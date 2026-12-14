@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import atexit
-
 from mcp.server.fastmcp import FastMCP
 
-from chimerax_mcp.server import _sync_cleanup
 import chimerax_mcp.server as full_server
 
 
@@ -53,12 +50,13 @@ CORE_TOOL_NAMES: tuple[str, ...] = (
     "save_session",
     "open_session",
     "save_image",
+    "preview_image",
     "record_movie",
     "list_chimerax_commands",
     "get_command_documentation",
 )
 
-mcp = FastMCP("ChimeraX Bridge (Core)")
+mcp = FastMCP("ChimeraX Bridge (Core)", lifespan=full_server.server_lifespan)
 
 for tool_name in CORE_TOOL_NAMES:
     mcp.add_tool(getattr(full_server, tool_name), name=tool_name)
@@ -66,5 +64,4 @@ for tool_name in CORE_TOOL_NAMES:
 
 def main() -> None:
     """Run the curated core-profile MCP server."""
-    atexit.register(_sync_cleanup)
     mcp.run()

@@ -1,3 +1,8 @@
+import asyncio
+import json
+import subprocess
+
+import aiohttp
 import pytest
 from unittest.mock import patch, AsyncMock, MagicMock
 from chimerax_mcp.chimera_rest import (
@@ -41,6 +46,14 @@ class TestFindChimeraXExecutable:
 
 
 class TestFindAvailablePort:
+    def test_does_not_scan_past_the_last_tcp_port(self):
+        with patch("chimerax_mcp.chimera_rest.socket.socket") as sock:
+            bind = sock.return_value.__enter__.return_value.bind
+            bind.side_effect = OSError("busy")
+            with pytest.raises(RuntimeError, match="65535-65535"):
+                find_available_port(65535)
+            bind.assert_called_once_with(("localhost", 65535))
+
     def test_finds_open_port(self):
         port = find_available_port(49152)
         assert 49152 <= port < 49252
@@ -84,55 +97,32 @@ class TestRunChimeraXCommand:
                 await run_chimerax_command("open 1abc", port=59999)
 
     @pytest.mark.asyncio
-    async def test_parses_successful_json_response(self):
-        import chimerax_mcp.chimera_rest as rest_mod
-        old_default = rest_mod._default_port
-
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.json = AsyncMock(return_value={
+    async def test_parses_successful_json_response(self, rest_state):
+        session = _session(_ok_response({
             "python values": [None],
             "json values": [None],
             "log messages": {"info": ["Opened 1abc"]},
             "error": None,
-        })
-        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_response.__aexit__ = AsyncMock(return_value=False)
-
-        mock_session = AsyncMock()
-        mock_session.get = MagicMock(return_value=mock_response)
-
-        try:
-            with patch("chimerax_mcp.chimera_rest.get_session", return_value=mock_session):
-                with patch("chimerax_mcp.chimera_rest.is_chimerax_running", return_value=True):
-                    with patch("chimerax_mcp.chimera_rest.find_best_chimerax_instance", return_value=8080):
-                        result = await run_chimerax_command("open 1abc")
-                        assert result["logs"]["info"] == ["Opened 1abc"]
-                        assert rest_mod._default_port == 8080
-        finally:
-            rest_mod._default_port = old_default
+        }))
+        with patch.object(rest_state, "get_session", return_value=session):
+            result = await run_chimerax_command("open 1abc")
+        assert result["logs"]["info"] == ["Opened 1abc"]
+        assert rest_state._default_port == 8080
+        session.get.assert_called_once()
+        assert session.get.call_args.kwargs["allow_redirects"] is False
+        assert session.post.call_args.kwargs["allow_redirects"] is False
 
     @pytest.mark.asyncio
-    async def test_raises_on_chimerax_error(self):
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.json = AsyncMock(return_value={
+    async def test_raises_on_chimerax_error(self, rest_state):
+        session = _session(_ok_response({
             "python values": [],
             "json values": [],
             "log messages": {},
             "error": {"type": "UserError", "message": "Unknown command: foobar"},
-        })
-        mock_response.__aenter__ = AsyncMock(return_value=mock_response)
-        mock_response.__aexit__ = AsyncMock(return_value=False)
-
-        mock_session = AsyncMock()
-        mock_session.get = MagicMock(return_value=mock_response)
-
-        with patch("chimerax_mcp.chimera_rest.get_session", return_value=mock_session):
-            with patch("chimerax_mcp.chimera_rest.is_chimerax_running", return_value=True):
-                with patch("chimerax_mcp.chimera_rest.find_best_chimerax_instance", return_value=8080):
-                    with pytest.raises(Exception, match="Unknown command"):
-                        await run_chimerax_command("foobar")
+        }))
+        with patch.object(rest_state, "get_session", return_value=session):
+            with pytest.raises(Exception, match="Unknown command"):
+                await run_chimerax_command("foobar")
 
 
 class TestFindBestChimeraXInstance:
@@ -203,13 +193,6 @@ class TestParseInfoJson:
 # Transport behaviour: port selection, error reporting, launching
 # ---------------------------------------------------------------------------
 
-import asyncio
-import json
-import os
-import subprocess
-
-import aiohttp
-
 import chimerax_mcp.chimera_rest as rest_mod
 
 
@@ -240,12 +223,15 @@ def _refused():
 
 def _session(*responses):
     session = MagicMock()
-    session.get = MagicMock(side_effect=list(responses))
+    page = _ok_response()
+    page.read = AsyncMock(return_value=b"<title>Chimera Web Command Line</title>")
+    session.get = MagicMock(return_value=page)
+    session.post = MagicMock(side_effect=list(responses))
     return session
 
 
 def _called_port(session, call_index=0):
-    url = session.get.call_args_list[call_index][0][0]
+    url = session.post.call_args_list[call_index][0][0]
     return int(url.split(":")[-1].split("/")[0])
 
 
@@ -262,15 +248,47 @@ def rest_state():
 
 
 class TestPortSelection:
+    async def test_only_sends_commands_to_identified_instances(self, rest_state):
+        session = _session()
+        session.get.return_value.read.return_value = b"<html>Welcome!</html>"
+        with patch.object(rest_state, "get_session", return_value=session):
+            assert not await is_chimerax_running(8080)
+            with pytest.raises(RuntimeError, match="command page"):
+                await run_chimerax_command("version", port=8080)
+        session.post.assert_not_called()
+        assert not rest_state._instances
+
+    async def test_configured_and_common_ports_are_discovered_once(self, rest_state, monkeypatch):
+        monkeypatch.setattr(rest_state, "DEFAULT_CHIMERAX_PORT", 9541)
+        rest_state._remember_instance(9400, session_name="second", promote=True)
+        probe = AsyncMock(side_effect=lambda port: port in {9400, 9541, 8088, 9000})
+        with patch.object(rest_state, "is_chimerax_running", probe):
+            running = await rest_state.list_running_instances()
+        assert list(running) == [9400, 9541, 8088, 9000]
+        assert running[9400]["session_name"] == "second"
+        assert probe.await_count == len({c.args[0] for c in probe.await_args_list})
+
+    async def test_unavailable_explicit_port_never_launches_or_falls_back(self, rest_state):
+        session = _session(_raising(_refused()))
+        with patch.object(rest_state, "get_session", return_value=session), \
+             patch.object(rest_state, "_find_running_port") as discover, \
+             patch.object(rest_state, "start_chimerax") as launch:
+            with pytest.raises(RuntimeError, match="port 8080"):
+                await run_chimerax_command("version", port=8080)
+        discover.assert_not_awaited()
+        launch.assert_not_awaited()
+
     @pytest.mark.asyncio
-    async def test_default_port_used_without_probing(self, rest_state):
+    async def test_known_default_port_used_without_probing(self, rest_state):
+        rest_state._remember_instance(8080)
         session = _session(_ok_response())
         probe = AsyncMock(side_effect=AssertionError("must not probe on the happy path"))
         with patch("chimerax_mcp.chimera_rest.get_session", return_value=session), \
              patch("chimerax_mcp.chimera_rest._probe_running_ports", probe):
             result = await run_chimerax_command("version")
         assert result["logs"]["info"] == ["ok"]
-        assert session.get.call_count == 1
+        session.get.assert_not_called()
+        session.post.assert_called_once()
         assert _called_port(session) == 8080
 
     @pytest.mark.asyncio
@@ -306,6 +324,33 @@ class TestPortSelection:
 
 
 class TestErrorReporting:
+    @pytest.mark.parametrize("kwargs", [{"port": 0}, {"port": -1}, {"port": 65536}, {"timeout": 0}])
+    async def test_reject_invalid_settings_before_connecting(self, rest_state, kwargs):
+        with patch.object(rest_state, "get_session") as session:
+            with pytest.raises(ValueError):
+                await run_chimerax_command("version", **kwargs)
+        session.assert_not_awaited()
+
+    @pytest.mark.parametrize("response_kind", ["plain", "redirect", "unrelated", "malformed"])
+    async def test_never_replays_an_ambiguous_result(self, rest_state, response_kind):
+        resp = _ok_response()
+        if response_kind == "plain":
+            resp.json.side_effect = ValueError("plain text")
+        elif response_kind == "redirect":
+            resp.status = 307
+        elif response_kind == "unrelated":
+            resp.json.return_value = {"ok": True}
+        else:
+            resp.json.return_value = {"json values": [], "python values": [], "log messages": None}
+        session = _session(resp, _ok_response())
+        with patch.object(rest_state, "get_session", return_value=session), \
+             patch.object(rest_state, "_find_running_port", return_value=8081) as discover:
+            with pytest.raises(RuntimeError, match="may have run"):
+                await run_chimerax_command("turn y 30")
+        discover.assert_not_awaited()
+        session.post.assert_called_once()
+        assert rest_state._default_port == 8080
+
     @pytest.mark.asyncio
     async def test_timeout_has_actionable_message(self, rest_state):
         session = _session(_raising(asyncio.TimeoutError()))
@@ -336,6 +381,28 @@ class TestErrorReporting:
 
 
 class TestLaunching:
+    async def test_concurrent_startup_reuses_first_launch(self, rest_state, monkeypatch):
+        monkeypatch.setattr(rest_state, "_launch_lock", asyncio.Lock())
+        ready = False
+
+        async def discover():
+            return ready, 8080
+
+        async def wait_for_start(port):
+            nonlocal ready
+            await asyncio.sleep(0)
+            ready = True
+            return True
+
+        with patch.object(rest_state, "check_existing_rest_server", discover), \
+             patch.object(rest_state, "is_chimerax_running", wait_for_start), \
+             patch.object(rest_state, "find_chimerax_executable", return_value="ChimeraX"), \
+             patch.object(rest_state, "find_available_port", return_value=8080), \
+             patch.object(rest_state, "start_chimerax_daemon", return_value=True) as launch:
+            results = await asyncio.gather(rest_state.start_chimerax(), rest_state.start_chimerax())
+        assert results == [(True, 8080), (True, 8080)]
+        launch.assert_called_once_with(8080)
+
     def test_daemon_is_detached_from_mcp_stdio(self):
         with patch("chimerax_mcp.chimera_rest.find_chimerax_executable", return_value="/x/ChimeraX"), \
              patch("chimerax_mcp.chimera_rest.subprocess.Popen") as popen, \

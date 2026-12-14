@@ -42,6 +42,12 @@ if DEBUG:
 _instances: dict[int, dict] = {}          # port -> instance info
 _default_port: int = DEFAULT_CHIMERAX_PORT
 _session: Optional[aiohttp.ClientSession] = None
+_launch_lock = asyncio.Lock()
+
+
+def _validate_port(port: int) -> None:
+    if not 1 <= port <= 65535:
+        raise ValueError(f"ChimeraX port must be between 1 and 65535, got {port}")
 
 
 def _unique_ports(ports: list[int]) -> list[int]:
@@ -73,7 +79,7 @@ async def _probe_running_ports(ports: list[int]) -> dict[int, bool]:
 
     statuses: dict[int, bool] = {}
     for port, result in zip(unique_ports, results):
-        statuses[port] = bool(result) if not isinstance(result, Exception) else False
+        statuses[port] = result is True
     return statuses
 
 
@@ -134,7 +140,9 @@ def find_chimerax_executable() -> Optional[str]:
 
 def find_available_port(start_port: int = 8080) -> int:
     """Find the first available TCP port starting at start_port (up to +100)."""
-    for port in range(start_port, start_port + 100):
+    _validate_port(start_port)
+    last_port = min(start_port + 99, 65535)
+    for port in range(start_port, last_port + 1):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 0)
@@ -142,7 +150,7 @@ def find_available_port(start_port: int = 8080) -> int:
             return port
         except OSError:
             continue
-    raise RuntimeError(f"No available port found in range {start_port}-{start_port + 99}")
+    raise RuntimeError(f"No available port found in range {start_port}-{last_port}")
 
 
 # ---------------------------------------------------------------------------
@@ -153,6 +161,7 @@ def get_chimerax_url(port: Optional[int] = None) -> str:
     """Return the base URL for the ChimeraX REST server."""
     if port is None:
         port = _default_port
+    _validate_port(port)
     return f"http://{CHIMERAX_HOST}:{port}"
 
 
@@ -186,17 +195,32 @@ async def get_session() -> aiohttp.ClientSession:
 # 5. is_chimerax_running
 # ---------------------------------------------------------------------------
 
+class _UnexpectedResponse(Exception):
+    """The port answered, but not like a ChimeraX REST server in JSON mode."""
+
+
+async def _verify_endpoint(session: aiohttp.ClientSession, port: int, timeout: aiohttp.ClientTimeout) -> None:
+    """Check the static command page without running anything in the session."""
+    url = f"{get_chimerax_url(port)}/cmdline.html"
+    async with session.get(url, timeout=timeout, allow_redirects=False) as resp:
+        if resp.status != 200:
+            raise _UnexpectedResponse(f"HTTP {resp.status}")
+        # Other local web apps commonly return their home page for every URL.
+        # The title in ChimeraX's bundled cmdline.html still uses 'Chimera'.
+        page = (await resp.read()).lower()
+        if not (b"chimera web command line" in page or b"chimerax web command line" in page):
+            raise _UnexpectedResponse("unrecognized command page")
+
+
 async def is_chimerax_running(port: Optional[int] = None) -> bool:
     """Return True if a ChimeraX REST server is reachable on the given port."""
     if port is None:
         port = _default_port
-    url = f"http://{CHIMERAX_HOST}:{port}/cmdline.html"
+    _validate_port(port)
     try:
-        timeout = aiohttp.ClientTimeout(total=1)
-        session = await get_session()
-        async with session.get(url, timeout=timeout) as resp:
-            return resp.status == 200
-    except Exception:
+        await _verify_endpoint(await get_session(), port, aiohttp.ClientTimeout(total=1))
+        return True
+    except (aiohttp.ClientError, asyncio.TimeoutError, _UnexpectedResponse):
         return False
 
 
@@ -208,17 +232,11 @@ async def list_running_instances() -> dict:
     """Return a dict of all detected running ChimeraX REST instances."""
     running: dict = {}
 
-    known_ports = list(_instances.keys())
-    scanned_ports = list(range(8080, 8090))
-    statuses = await _probe_running_ports(known_ports + scanned_ports)
-
-    for port in known_ports:
-        if statuses.get(port):
-            running[port] = _instances[port]
-
-    for port in scanned_ports:
-        if port not in running and statuses.get(port):
-            _remember_instance(port, auto_discovered=True)
+    statuses = await _probe_running_ports(_candidate_ports())
+    for port, reachable in statuses.items():
+        if reachable:
+            if port not in _instances:
+                _remember_instance(port, auto_discovered=True)
             running[port] = _instances[port]
 
     return running
@@ -282,7 +300,15 @@ async def start_chimerax(
     """
     if port is None:
         port = _default_port
+    _validate_port(port)
 
+    # Serialize port allocation through readiness. Concurrent first tool calls
+    # must re-check for an instance after the previous launch completes.
+    async with _launch_lock:
+        return await _start_chimerax(port, session_name, force_new)
+
+
+async def _start_chimerax(port: int, session_name: Optional[str], force_new: bool) -> tuple[bool, int]:
     # Reuse an existing instance unless the caller explicitly wants a new one.
     # (With force_new, find_available_port below skips ports already bound by
     # a running ChimeraX, so a genuinely new instance is launched.)
@@ -290,10 +316,10 @@ async def start_chimerax(
         if port == _default_port:
             found, existing_port = await check_existing_rest_server()
             if found:
-                _remember_instance(existing_port, auto_discovered=True)
+                if existing_port not in _instances:
+                    _remember_instance(existing_port, auto_discovered=True)
                 return True, existing_port
-
-        if await is_chimerax_running(port):
+        elif await is_chimerax_running(port):
             _remember_instance(port)
             return True, port
 
@@ -301,30 +327,23 @@ async def start_chimerax(
         return False, port
 
     # Choose an available port if the requested one is in use
-    try:
-        actual_port = find_available_port(port)
-    except RuntimeError:
-        actual_port = port
+    actual_port = find_available_port(port)
 
     if not start_chimerax_daemon(actual_port):
         return False, actual_port
 
-    # Register in instances
-    _remember_instance(
-        actual_port,
-        session_name=session_name,
-        started_at=time.time(),
-    )
-
     # Wait up to 30 seconds
     logger.info("Waiting for ChimeraX to start on port %d...", actual_port)
-    start_time = time.time()
+    started_at = time.time()
+    start_time = time.monotonic()
     last_progress = start_time
-    while time.time() - start_time < 30:
+    while time.monotonic() - start_time < 30:
         if await is_chimerax_running(actual_port):
-            logger.info("ChimeraX ready on port %d (%.1fs)", actual_port, time.time() - start_time)
+            _instances.pop(actual_port, None)
+            _remember_instance(actual_port, session_name=session_name, started_at=started_at)
+            logger.info("ChimeraX ready on port %d (%.1fs)", actual_port, time.monotonic() - start_time)
             return True, actual_port
-        now = time.time()
+        now = time.monotonic()
         if now - last_progress >= 5:
             elapsed = int(now - start_time)
             logger.debug("Still waiting for ChimeraX on port %d... (%ds)", actual_port, elapsed)
@@ -339,7 +358,7 @@ async def start_chimerax(
 # 9. check_existing_rest_server
 # ---------------------------------------------------------------------------
 
-_COMMON_PORTS = (8081, 8082, 8083, 7955, 9000)
+_COMMON_PORTS = (*range(8080, 8090), 7955, 9000)
 
 
 def _candidate_ports() -> list[int]:
@@ -388,14 +407,10 @@ async def find_best_chimerax_instance() -> int:
 # 11. _execute_command_request
 # ---------------------------------------------------------------------------
 
-class _UnexpectedResponse(Exception):
-    """The port answered, but not like a ChimeraX REST server in JSON mode."""
-
-
 def _unexpected_response_message(port: int, detail: str) -> str:
     return (
         f"Port {port} answered, but not as a ChimeraX REST server in JSON mode "
-        f"({detail}).\n"
+        f"({detail}). The command may have run. Check the ChimeraX log before retrying.\n"
         "→ If this is ChimeraX, restart its REST server in JSON mode by running in "
         f"ChimeraX: remotecontrol rest stop; remotecontrol rest start port {port} json true\n"
         "→ If another program owns this port, start ChimeraX on a different port "
@@ -407,14 +422,16 @@ async def _execute_command_request(
     session: aiohttp.ClientSession,
     url: str,
     command: str,
-    timeout: Optional[aiohttp.ClientTimeout] = None,
+    timeout: aiohttp.ClientTimeout,
 ) -> dict:
-    """Send a command to ChimeraX via GET and return a parsed result dict."""
-    kwargs = {}
-    if timeout is not None:
-        kwargs['timeout'] = timeout
+    """Send the same multipart POST as the ChimeraX web command line.
 
-    async with session.get(url, params={'command': command}, **kwargs) as resp:
+    A command can change state. Unlike a GET, aiohttp will not automatically
+    retry a POST on disconnect. The command also stays out of the URL.
+    """
+    form = aiohttp.FormData()
+    form.add_field("command", command, content_type="text/plain; charset=utf-8")
+    async with session.post(url, data=form, timeout=timeout, allow_redirects=False) as resp:
         if resp.status != 200:
             raise _UnexpectedResponse(f"HTTP {resp.status}")
         try:
@@ -423,8 +440,13 @@ async def _execute_command_request(
             data = await resp.json(content_type=None)
         except ValueError:
             data = None
-    if not isinstance(data, dict):
-        raise _UnexpectedResponse("response was not a JSON object")
+    if not (
+        isinstance(data, dict)
+        and isinstance(data.get("json values"), list)
+        and isinstance(data.get("python values"), list)
+        and isinstance(data.get("log messages"), dict)
+    ):
+        raise _UnexpectedResponse("missing or invalid ChimeraX JSON fields")
 
     # Handle ChimeraX error response
     error = data.get('error')
@@ -432,7 +454,7 @@ async def _execute_command_request(
         error_type = error.get('type', 'Error') if isinstance(error, dict) else 'Error'
         error_msg = error.get('message', str(error)) if isinstance(error, dict) else str(error)
         hint_message = add_error_hints(error_type, error_msg, command)
-        raise Exception(hint_message)
+        raise RuntimeError(hint_message)
 
     return {
         'return_values': data.get('python values', []),
@@ -459,81 +481,98 @@ async def run_chimerax_command(
 
     Returns a dict with keys: return_values, json_values, logs.
 
-    When ``port`` is None the last known-good default port is tried directly;
-    other ports are only probed if that fails. (ChimeraX's REST server handles
-    one request at a time, so probing before every command would double the
-    request count and queue probes behind in-flight commands.) An explicit
-    ``port`` is used as-is and does not change the default.
+    Verify a new endpoint before sending commands. Reuse known ports directly
+    because a probe would queue behind any in-flight command. Only discover
+    alternatives if the original command could not have reached ChimeraX.
+    An explicit port never falls back, launches, or changes the default.
     """
     explicit_port = port is not None
     if port is None:
         port = _default_port
-
+    _validate_port(port)
     if timeout is None:
         timeout = DEFAULT_TIMEOUT
+    if timeout <= 0:
+        raise ValueError("ChimeraX timeout must be positive")
+    if not command.strip():
+        raise ValueError("ChimeraX command cannot be empty")
 
     session = await get_session()
     aio_timeout = aiohttp.ClientTimeout(total=timeout)
 
-    async def run_on(target_port: int, promote: bool) -> dict:
-        url = f"{get_chimerax_url(target_port)}/run"
-        logger.debug(
-            "Running command on port %d: %s (timeout=%ds)", target_port, command, timeout
-        )
+    async def send(target: int) -> dict:
+        url = f"{get_chimerax_url(target)}/run"
+        logger.debug("Running command on port %d: %s (timeout=%ds)", target, command, timeout)
         try:
             result = await _execute_command_request(session, url, command, aio_timeout)
+        except _UnexpectedResponse as exc:
+            _instances.pop(target, None)
+            raise RuntimeError(_unexpected_response_message(target, str(exc))) from None
         except asyncio.TimeoutError:
-            raise Exception(
-                f"ChimeraX on port {target_port} did not respond within {timeout}s "
+            raise RuntimeError(
+                f"ChimeraX on port {target} did not respond within {timeout}s "
                 f"to: {command[:200]}\n"
-                "→ The command may still be running inside ChimeraX; check its log "
-                "before retrying\n"
+                "→ The command may still be running inside ChimeraX. Check its log "
+                "before retrying.\n"
                 "→ Raise CHIMERAX_TIMEOUT for long-running commands"
             ) from None
-        _remember_instance(target_port, promote=promote)
-        logger.debug("Command completed: %s", command[:80])
+        except aiohttp.ClientConnectorError:
+            # Connection establishment failed before any command was sent.
+            raise
+        except aiohttp.ClientError as exc:
+            _instances.pop(target, None)
+            raise RuntimeError(
+                f"Lost the response from ChimeraX on port {target} ({exc}). "
+                "The command may have run. Check the ChimeraX log before retrying."
+            ) from None
+        # A concurrent set_default_session must take precedence.
+        _remember_instance(target, promote=not explicit_port and port == _default_port)
         return result
 
+    failure = None
     try:
-        return await run_on(port, promote=not explicit_port)
+        if port not in _instances:
+            await _verify_endpoint(session, port, aio_timeout)
+        return await send(port)
     except aiohttp.ClientConnectorError:
-        failure: Optional[_UnexpectedResponse] = None
-    except _UnexpectedResponse as exc:
+        _instances.pop(port, None)
         if explicit_port:
-            raise Exception(_unexpected_response_message(port, str(exc))) from None
-        failure = exc
+            raise RuntimeError(
+                f"Cannot connect to ChimeraX on port {port}. "
+                "Use list_chimerax_instances() to find an active session."
+            ) from None
+    except _UnexpectedResponse as exc:
+        # Only the static page check can reach this handler. A malformed
+        # /run response is final, since the command may have been executed.
+        failure = f"Port {port} did not serve the ChimeraX command page ({exc})."
+        if explicit_port:
+            raise RuntimeError(failure) from None
+    except asyncio.TimeoutError:
+        raise RuntimeError(
+            f"ChimeraX on port {port} did not respond within {timeout}s "
+            "during verification. No command was sent. Check CHIMERAX_TIMEOUT."
+        ) from None
 
-    if not explicit_port:
-        # The default port is gone (or isn't ChimeraX); look for another instance.
-        alternative = await _find_running_port(exclude=port)
-        if alternative is not None:
-            logger.info("Port %d unavailable, using ChimeraX on port %d", port, alternative)
-            try:
-                return await run_on(alternative, promote=True)
-            except _UnexpectedResponse as exc:
-                raise Exception(_unexpected_response_message(alternative, str(exc))) from None
+    alternative = await _find_running_port(exclude=port)
+    if alternative is not None:
+        logger.info("Port %d unavailable, using ChimeraX on port %d", port, alternative)
+        return await send(alternative)
+    if failure:
+        raise RuntimeError(f"{failure} Set CHIMERAX_PORT or use start_new_chimerax_session().")
 
-    if failure is not None:
-        raise Exception(_unexpected_response_message(port, str(failure)))
-
-    logger.info("Cannot connect to port %d, attempting auto-launch", port)
     if find_chimerax_executable() is None:
-        raise Exception(
+        raise RuntimeError(
             f"Cannot connect to ChimeraX on port {port} and no ChimeraX "
             "executable was found. Please start ChimeraX manually, or set "
             "CHIMERAX_PATH to the ChimeraX executable."
         )
     success, actual_port = await start_chimerax(port=port)
     if not success:
-        raise Exception(
+        raise RuntimeError(
             f"Cannot connect to ChimeraX on port {port} and failed to start "
             "a new instance automatically."
         )
-    logger.info("Auto-launched ChimeraX on port %d", actual_port)
-    try:
-        return await run_on(actual_port, promote=not explicit_port)
-    except _UnexpectedResponse as exc:
-        raise Exception(_unexpected_response_message(actual_port, str(exc))) from None
+    return await send(actual_port)
 
 
 # ---------------------------------------------------------------------------
@@ -558,25 +597,18 @@ def parse_info_json(result: dict) -> list[dict]:
     if raw is None:
         return []
 
-    # If it's a JSON string, parse it
+    # Bad output must not be reported as an empty session.
     if isinstance(raw, str):
         try:
-            parsed = _json.loads(raw)
-        except _json.JSONDecodeError:
-            return []
-        if isinstance(parsed, list):
-            return parsed
-        elif isinstance(parsed, dict):
-            return [parsed]
-        return []
+            raw = _json.loads(raw)
+        except _json.JSONDecodeError as exc:
+            raise ValueError("Invalid JSON in ChimeraX info response") from exc
 
-    # Already parsed
-    if isinstance(raw, list):
-        return raw
     if isinstance(raw, dict):
         return [raw]
-
-    return []
+    if isinstance(raw, list) and all(isinstance(row, dict) for row in raw):
+        return raw
+    raise ValueError("Expected a list of objects in ChimeraX info response")
 
 
 # ---------------------------------------------------------------------------

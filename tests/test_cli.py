@@ -2,6 +2,9 @@ import json
 import os
 import stat
 import asyncio
+import tomllib
+
+import pytest
 
 from chimerax_mcp.client_setup import (
     _prefer_venv_python_symlink,
@@ -25,6 +28,18 @@ class TestClientNormalization:
 
 
 class TestConfigRendering:
+    def test_print_config_stdout_is_valid_json(self, capsys):
+        from chimerax_mcp.cli import main
+
+        assert main(["print-config", "cursor"]) == 0
+        output = capsys.readouterr()
+        assert "chimerax" in json.loads(output.out)["mcpServers"]
+        assert "Default config path" in output.err
+
+    def test_codex_home_override(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+        assert default_config_path("codex") == tmp_path / "config.toml"
+
     def test_renders_codex_config(self):
         snippet = render_config_for_client(
             "codex",
@@ -47,6 +62,62 @@ class TestConfigRendering:
 
 
 class TestClientSetup:
+    def test_codex_resync_preserves_settings_and_comments(self, tmp_path):
+        path = tmp_path / "config.toml"
+        path.write_text(
+            '[mcp_servers."chimerax"] # local config\n'
+            'command = "old"\nenabled = false\n'
+            'disabled_tools = ["run_command"]\n'
+            '[mcp_servers.chimerax.env]\nCHIMERAX_PORT = "9500"\n'
+            '[mcp_servers.other]\ncommand = "other"\n',
+            encoding="utf-8",
+        )
+        command = r"C:\Users\A B\python.exe"
+        for _ in range(2):
+            setup_client_config("codex", path=str(path), python_path=command, profile="core")
+        text = path.read_text(encoding="utf-8")
+        assert "# local config" in text
+        servers = tomllib.loads(text)["mcp_servers"]
+        assert servers["other"]["command"] == "other"
+        assert servers["chimerax"]["command"] == command
+        assert servers["chimerax"]["args"][-1] == "core"
+        assert servers["chimerax"]["env"] == {"CHIMERAX_PORT": "9500"}
+        assert servers["chimerax"]["disabled_tools"] == ["run_command"]
+        assert servers["chimerax"]["enabled"] is False
+
+    def test_json_resync_preserves_user_options_and_symlink(self, tmp_path):
+        path = tmp_path / "real.json"
+        link = tmp_path / "config.json"
+        link.symlink_to(path)
+        options = {"disabled": True, "env": {"CHIMERAX_PORT": "9300"}}
+        path.write_text(json.dumps({"mcpServers": {"chimerax": options, "other": {}}}))
+        setup_client_config("cline", path=str(link), python_path="python3")
+        assert link.is_symlink()
+        servers = json.loads(path.read_text())["mcpServers"]
+        assert servers["other"] == {}
+        assert servers["chimerax"] == dict(options, command="python3", args=["-m", "chimerax_mcp", "serve"])
+
+    @pytest.mark.parametrize(("client", "text"), [
+        ("codex", "[mcp_servers.chimerax"),
+        ("codex", 'mcp_servers = ["custom"]'),
+        ("codex", '[mcp_servers.chimerax]\nurl = "https://example.com"'),
+        ("cursor", '{"mcpServers": ["other"]}'),
+        ("cursor", '{"mcpServers": {"chimerax": "custom"}}'),
+        ("cursor", "[]"),
+    ])
+    def test_refuses_to_overwrite_incompatible_config(self, tmp_path, client, text):
+        path = tmp_path / "config"
+        path.write_text(text)
+        with pytest.raises(ValueError):
+            setup_client_config(client, path=str(path))
+        assert path.read_text() == text
+
+    def test_invalid_timeout_leaves_config_alone(self, tmp_path):
+        path = tmp_path / "config.toml"
+        with pytest.raises(ValueError, match="positive"):
+            setup_client_config("codex", path=str(path), timeout_sec=0)
+        assert not path.exists()
+
     def test_writes_cursor_json_config(self, tmp_path):
         config_path = tmp_path / "cursor.json"
         message = setup_client_config(

@@ -64,14 +64,19 @@ else
     info "Reusing existing .venv/"
 fi
 
-PIP="./.venv/bin/pip"
+VENV_PYTHON="./.venv/bin/python"
 CHIMERAX_MCP="./.venv/bin/chimerax-mcp"
 
+if ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
+    info "Bootstrapping pip in the existing virtual environment"
+    "$VENV_PYTHON" -m ensurepip --upgrade
+fi
+
 info "Upgrading pip"
-"$PIP" install --quiet --upgrade pip
+"$VENV_PYTHON" -m pip install --quiet --upgrade pip
 
 info "Installing chimerax-mcp"
-"$PIP" install --quiet .
+"$VENV_PYTHON" -m pip install --quiet .
 
 if [[ ! -x "$CHIMERAX_MCP" ]]; then
     die "install completed but ${CHIMERAX_MCP} is missing — check pip output above"
@@ -79,8 +84,13 @@ fi
 
 # --- client setup -----------------------------------------------------------
 
-info "Writing MCP config for client: ${CLIENT}"
-"$CHIMERAX_MCP" setup "$CLIENT"
+if [[ "$CLIENT" == "claude-code" ]]; then
+    info "Preparing Claude Code registration command"
+    CLAUDE_SETUP=$("$CHIMERAX_MCP" setup "$CLIENT")
+else
+    info "Writing MCP config for client: ${CLIENT}"
+    "$CHIMERAX_MCP" setup "$CLIENT"
+fi
 
 # --- verification -----------------------------------------------------------
 
@@ -104,9 +114,13 @@ Next steps for Codex Desktop:
   2. Reopen Codex.app.
   3. Ask Codex: "List the ChimeraX tools you have available."
 
-The same ~/.codex/config.toml is used by Codex CLI, so `codex` in a terminal
-will see the tools too.
+Codex CLI uses the same config file as Codex Desktop.
 EOF
+        ;;
+    claude-code)
+        echo
+        echo "Run this command in your project to register the server with Claude Code:"
+        printf '%s\n' "$CLAUDE_SETUP"
         ;;
     claude-desktop)
         echo

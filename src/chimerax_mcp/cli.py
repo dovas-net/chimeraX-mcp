@@ -8,14 +8,6 @@ import sys
 from pathlib import Path
 
 from chimerax_mcp import __version__
-from chimerax_mcp.chimera_rest import (
-    DEFAULT_CHIMERAX_PORT,
-    DEFAULT_TIMEOUT,
-    check_existing_rest_server,
-    cleanup,
-    find_chimerax_executable,
-    list_running_instances,
-)
 from chimerax_mcp.client_setup import (
     SUPPORTED_LOCAL_CLIENTS,
     default_config_path,
@@ -23,9 +15,6 @@ from chimerax_mcp.client_setup import (
     render_config_for_client,
     setup_client_config,
 )
-from chimerax_mcp.core_server import CORE_TOOL_NAMES
-from chimerax_mcp.docs import get_docs_path
-import chimerax_mcp.server as full_server
 
 
 def _serve(profile: str) -> int:
@@ -41,13 +30,23 @@ def _serve(profile: str) -> int:
 
 async def _doctor_report() -> tuple[int, str]:
     """Collect an environment report for local setup troubleshooting."""
+    from chimerax_mcp import server as full_server
+    from chimerax_mcp.chimera_rest import (
+        DEFAULT_CHIMERAX_PORT,
+        DEFAULT_TIMEOUT,
+        cleanup,
+        find_chimerax_executable,
+        list_running_instances,
+    )
+    from chimerax_mcp.core_server import CORE_TOOL_NAMES
+    from chimerax_mcp.docs import get_docs_path
+
     lines: list[str] = []
 
     try:
         exe = find_chimerax_executable()
         docs_path = get_docs_path()
         instances = await list_running_instances()
-        found_existing, existing_port = await check_existing_rest_server()
         full_tool_count = len(await full_server.mcp.list_tools())
         core_tool_count = len(CORE_TOOL_NAMES)
 
@@ -70,19 +69,15 @@ async def _doctor_report() -> tuple[int, str]:
         else:
             lines.append("[WARN] ChimeraX docs path not found")
 
-        if found_existing:
-            lines.append(f"[OK] Reachable ChimeraX REST instance on port {existing_port}")
-        else:
-            lines.append("[WARN] No reachable ChimeraX REST instance detected")
-
         if instances:
+            lines.append(f"[OK] Reachable ChimeraX REST instance on port {next(iter(instances))}")
             lines.append("Running instances:")
             for port, info in sorted(instances.items()):
                 label = info.get("session_name") or "unnamed"
                 auto = " auto-discovered" if info.get("auto_discovered") else ""
                 lines.append(f"  - port {port}: {label}{auto}")
         else:
-            lines.append("Running instances: none")
+            lines.append("[WARN] No reachable ChimeraX REST instance detected")
 
         lines.append("")
         lines.append("Recommended next steps:")
@@ -91,7 +86,7 @@ async def _doctor_report() -> tuple[int, str]:
         lines.append("  3. To add or re-sync a client config, run `chimerax-mcp setup <client-name>`.")
         lines.append("  4. For lighter clients (Windsurf), use `chimerax-mcp serve --profile core`.")
 
-        exit_code = 0 if exe or found_existing else 1
+        exit_code = 0 if exe or instances else 1
         return exit_code, "\n".join(lines)
     finally:
         await cleanup()
@@ -205,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             default_path = default_config_path(client)
             if default_path is not None:
-                print(f"# Default config path: {default_path}")
+                print(f"# Default config path: {default_path}", file=sys.stderr)
             print(snippet)
             return 0
         except ValueError as exc:
@@ -223,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(message)
             return 0
-        except ValueError as exc:
+        except (ValueError, OSError) as exc:
             print(str(exc), file=sys.stderr)
             return 2
 

@@ -11,7 +11,8 @@ ChimeraX MCP bridges the gap between conversational AI and molecular visualizati
 The server handles everything automatically: discovering or launching ChimeraX instances, managing sessions across multiple ports, formatting results, and providing contextual error hints when something goes wrong.
 
 **Key capabilities:**
-- **119 specialized tools** covering the full structural biology workflow
+- **120 tools** in the full profile and 46 in the core profile
+- **Inline previews** let image-capable clients inspect the current view before exporting a figure
 - **Auto-launch** — ChimeraX starts automatically when needed, no manual setup
 - **Multi-session** — work with multiple ChimeraX instances simultaneously
 - **Input validation** — atomspec validation and error hints for common mistakes
@@ -54,7 +55,20 @@ Install for a different client instead:
 ./install.sh windsurf
 ```
 
-> **Windows users:** `install.sh` is bash-only. Follow the [Manual Installation](#manual-installation) steps below in PowerShell.
+For Claude Code, run the registration command printed at the end of the installer in your project directory.
+
+### Windows installation
+
+Run these commands in PowerShell with Python 3.11 or newer installed.
+
+```powershell
+git clone https://github.com/dovas-net/chimeraX-mcp.git
+cd chimeraX-mcp
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+.\.venv\Scripts\chimerax-mcp.exe setup codex
+.\.venv\Scripts\chimerax-mcp.exe doctor
+```
 
 ### Manual Installation
 
@@ -78,8 +92,28 @@ chimerax-mcp list-clients                 # list supported local clients
 chimerax-mcp print-config codex           # preview a config snippet without writing
 chimerax-mcp setup codex                  # write/update a client's MCP config
 chimerax-mcp serve                        # run the MCP server (used by clients)
-chimerax-mcp serve --profile core         # lighter tool profile (~45 tools)
+chimerax-mcp serve --profile core         # lighter tool profile (46 tools)
 ```
+
+`print-config` writes the snippet to standard output and the suggested path to standard error. For example, `chimerax-mcp print-config cursor > cursor-example.json` creates valid JSON.
+
+### Check the connection and preview a view
+
+1. Run `chimerax-mcp doctor` to check for a local installation or a running REST server.
+2. Restart the MCP client. Ask it to list the models in your session, then call `preview_image`. The first command can launch ChimeraX if needed.
+3. Inspect the inline JPEG. The default is 960 × 720 pixels and each dimension can be set up to 1600 pixels. The preview preserves selection highlights and deletes its temporary file. Use `save_image` for a permanent export or a client that only displays text.
+
+If you already have a ChimeraX window open, enter this in its command line to connect to that window.
+
+```text
+remotecontrol rest start port 8080 json true log true
+```
+
+The bridge checks the configured port, known sessions, ports 8080–8089, 7955, and 9000. Use `list_chimerax_instances` to find ports. Pass `session_id` to target a running session explicitly. If that port is unavailable, the tool returns an error and leaves other sessions alone. Omit `session_id` to allow discovery and auto-launch.
+
+If a command times out or the response is unreadable, check the ChimeraX log before retrying. The command may already have run. If REST was started without JSON output, run `remotecontrol rest stop` in ChimeraX and then start it again with the command above.
+
+**Local access.** Both profiles include `run_command`, which can execute arbitrary ChimeraX commands. Only connect trusted clients and keep the REST endpoint on localhost. A preview sends the visible scene to your MCP client.
 
 ## Platform Support
 
@@ -223,7 +257,9 @@ Open Cline panel > MCP Servers icon > "Configure MCP Servers", or edit directly:
 
 The easiest path is `./install.sh` (see [Quick Install](#quick-install-codex-desktop-codex-cli-and-more) above) — it writes the config block below for you.
 
-If you'd rather edit the file by hand, open `~/.codex/config.toml` (note: TOML format, not JSON) and append:
+Setup uses `$CODEX_HOME/config.toml` when `CODEX_HOME` is set and `~/.codex/config.toml` otherwise. Running setup again updates the command, arguments and timeout while preserving comments, environment variables, tool restrictions and the existing enabled setting.
+
+For manual setup, add this section once.
 
 ```toml
 [mcp_servers.chimerax]
@@ -307,7 +343,7 @@ Replace `/path/to/chimeraX-mcp` with your actual install path. ChimeraX auto-lau
 | `CHIMERAX_TIMEOUT` | `60` | Default command timeout (seconds) |
 | `CHIMERAX_DEBUG` | `false` | Enable debug logging (`1`, `true`, or `yes`) |
 
-## Available Tools (119)
+## Available Tools (120)
 
 ### Core (2)
 
@@ -453,7 +489,7 @@ Replace `/path/to/chimeraX-mcp` with your actual install path. ChimeraX auto-lau
 | `move_model` | Translate models or camera along an axis |
 | `record_movie` | Record, stop, and encode movies (H.264, VP8, GIF, APNG) |
 
-### Scene & Session Management (10)
+### Scene & Session Management (11)
 
 | Tool | Description |
 |------|-------------|
@@ -466,6 +502,7 @@ Replace `/path/to/chimeraX-mcp` with your actual install path. ChimeraX auto-lau
 | `check_chimerax_status` | Health check on a specific session |
 | `set_default_session` | Change which session receives commands by default |
 | `set_window_size` | Set the viewport window dimensions |
+| `preview_image` | Return a temporary viewport capture as an inline JPEG |
 | `save_image` | Save publication-quality screenshots |
 
 ### Rendering & Materials (2)
@@ -522,7 +559,7 @@ Replace `/path/to/chimeraX-mcp` with your actual install path. ChimeraX auto-lau
 
 | Tool | Description |
 |------|-------------|
-| `show_rna` | RNA-specific visualization (ladder, slab, tube, backbone) |
+| `build_rna` | Build an RNA model or path from base-pairing data |
 
 ### Camera Animation (4)
 
@@ -570,10 +607,12 @@ Replace `/path/to/chimeraX-mcp` with your actual install path. ChimeraX auto-lau
 
 ## Usage Examples
 
-Once configured, just ask Claude naturally:
+Try these requests with your MCP client.
 
 ```
 "Open PDB structure 1GCN and show it as ribbons colored by chain"
+
+"Show me an inline preview of the current view before saving a figure"
 
 "Find all hydrogen bonds in chain A"
 
@@ -605,7 +644,7 @@ Once configured, just ask Claude naturally:
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-# Run tests (216 tests)
+# Run the unit and stdio integration tests without a ChimeraX installation
 .venv/bin/pytest tests/ -v
 
 # Enable debug logging
@@ -616,7 +655,9 @@ CHIMERAX_DEBUG=true .venv/bin/python -m chimerax_mcp
 
 | Module | Role |
 |--------|------|
-| `server.py` | FastMCP instance, all 119 tool definitions, entry point |
+| `server.py` | FastMCP instance and full tool definitions |
+| `core_server.py` | Curated subset for clients with lower tool limits |
+| `cli.py` and `client_setup.py` | CLI entry point, diagnostics and client configuration |
 | `chimera_rest.py` | REST client, auto-launch, instance discovery, session management |
 | `formatting.py` | Response formatting, error hints, input validation |
 | `docs.py` | Atomspec guide, ChimeraX command documentation (HTML to markdown) |

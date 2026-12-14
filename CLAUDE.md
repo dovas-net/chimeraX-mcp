@@ -1,6 +1,6 @@
 # ChimeraX MCP Server
 
-Standalone MCP server connecting Claude Code CLI to UCSF ChimeraX for molecular visualization and structural analysis. 119 tools covering structure management, visualization, analysis, measurement, sequence, editing, volume/surface, selection, labels, surfaces, and session management.
+Standalone MCP server connecting local stdio clients to UCSF ChimeraX for molecular visualization and structural analysis. The full profile exposes 120 tools and the core profile exposes 46.
 
 ## Architecture
 
@@ -8,7 +8,9 @@ Standalone MCP server connecting Claude Code CLI to UCSF ChimeraX for molecular 
 Claude Code CLI → MCP (stdio) → chimerax-mcp (Python) → HTTP REST → ChimeraX
 ```
 
-- `src/chimerax_mcp/server.py` — FastMCP instance, all 119 tool definitions, `main()` entry point
+- `src/chimerax_mcp/server.py` — FastMCP instance, tool definitions, server lifespan
+- `src/chimerax_mcp/core_server.py` — core profile tool list
+- `src/chimerax_mcp/cli.py` and `client_setup.py` — CLI entry point, diagnostics and setup
 - `src/chimerax_mcp/chimera_rest.py` — REST client, auto-launch, instance discovery, `run_chimerax_command()`, `parse_info_json()`, env var config
 - `src/chimerax_mcp/formatting.py` — response formatting, error hints, `validate_atomspec()`, logging
 - `src/chimerax_mcp/docs.py` — atomspec guide, command doc lookup (HTML→markdown), ChimeraX installation discovery
@@ -60,16 +62,14 @@ claude mcp add chimerax -- .venv/bin/python -m chimerax_mcp
 
 ## ChimeraX REST API
 
-- Endpoint: `http://localhost:<port>/run?command=<url-encoded-command>`
+- Endpoint: multipart POST to `http://localhost:<port>/run` with a UTF-8 `command` field
 - JSON mode: `remotecontrol rest start port <N> json true log true`
 - Response: `{"json values": [...], "python values": [...], "log messages": {...}, "error": null}`
 - The REST server is a single-threaded `HTTPServer`: requests (including health probes) queue behind any running command
-- `run_chimerax_command(port=None)` sends straight to the last known-good default port and only probes other ports if that fails; an explicit port never changes the default
+- New ports are checked via `/cmdline.html`. Known ports receive commands directly. Never replay a command after an ambiguous response. Explicit ports disable fallback and auto-launch.
 - Non-JSON / non-200 replies raise an error explaining `json true`; timeouts raise an error naming `CHIMERAX_TIMEOUT`
 - ChimeraX is auto-launched as a detached `subprocess.Popen` (new session, stdio → devnull, since our stdout is the MCP channel) if not running
 
 ## Testing
 
-Tests mock `run_chimerax_command` with realistic ChimeraX JSON string responses. Use `make_result()` helper in `tests/test_tools.py`. Run with `.venv/bin/pytest` (the venv has all deps).
-
-ChimeraX 1.11.1 is installed at `/Applications/ChimeraX-1.11.1.app/`.
+Tool tests use the `make_result()` helper in `tests/test_tools.py`. The stdio tests launch both profiles against a local HTTP test server. The suite needs no ChimeraX installation.

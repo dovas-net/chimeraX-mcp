@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "chimerax-mcp"
-version = "0.4.0"
+version = "0.5.0"
 description = "MCP server for UCSF ChimeraX molecular visualization"
 readme = "README.md"
 license = "MIT"
@@ -13,18 +13,23 @@ authors = [
     {name = "ChimeraX MCP Contributors"}
 ]
 dependencies = [
-    # FastMCP (mcp.server.fastmcp) arrived in 1.2 and was removed in 2.0.
-    "mcp[cli]>=1.2.0,<2",
+    # Use the v1 FastMCP API with support for current Pydantic releases.
+    "mcp>=1.26.0,<2",
     "aiohttp>=3.9.0",
     "beautifulsoup4>=4.12.0",
     "html2text>=2024.2.26",
+    "tomlkit>=0.13,<1",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "pytest-asyncio>=0.23",
+    "pytest-asyncio>=0.24",
 ]
+
+[project.urls]
+Repository = "https://github.com/dovas-net/chimeraX-mcp"
+Issues = "https://github.com/dovas-net/chimeraX-mcp/issues"
 
 [project.scripts]
 chimerax-mcp = "chimerax_mcp.cli:main"
@@ -35,4 +40,5 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]

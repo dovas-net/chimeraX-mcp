@@ -3,10 +3,12 @@
 import json
 import logging
 import os
+import tempfile
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
 
 from chimerax_mcp.chimera_rest import (
     run_chimerax_command,
@@ -64,7 +66,6 @@ def _model_spec(model_id) -> str:
 
 def _default_output_path(prefix: str, extension: str) -> str:
     """Timestamped path in the platform temp dir (not a hard-coded /tmp)."""
-    import tempfile
     import time
 
     now = time.time()
@@ -721,6 +722,8 @@ async def save_image(
         transparent_background: If True, save with transparent background (default: False)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    if min(width, height, supersample) < 1:
+        raise ValueError("Image width, height, and supersample must all be positive")
     if not filename:
         filename = _default_output_path("chimerax", ".png")
 
@@ -735,6 +738,43 @@ async def save_image(
     session_info = f" from session {session_id}" if session_id else ""
     context = f"Saved image: {filename}{session_info} ({width}x{height}, supersample {supersample})"
     return format_chimerax_response(result, context)
+
+
+@mcp.tool()
+async def preview_image(
+    width: int = 960,
+    height: int = 720,
+    session_id: Optional[int] = None,
+) -> Image:
+    """Return the current ChimeraX view as an inline JPEG for visual inspection.
+
+    Preserves the current selection and removes the temporary file after reading.
+    Use save_image for a permanent or high-resolution export.
+
+    Args:
+        width: Preview width in pixels (1–1600).
+        height: Preview height in pixels (1–1600).
+        session_id: ChimeraX session port (defaults to primary session).
+    """
+    if not (1 <= width <= 1600 and 1 <= height <= 1600):
+        raise ValueError("Preview width and height must each be between 1 and 1600 pixels")
+
+    with tempfile.TemporaryDirectory(prefix="chimerax_preview_") as directory:
+        path = Path(directory) / "preview.jpg"
+        await run_chimerax_command(
+            f"save {quote_chimerax_arg(str(path))} width {width} height {height} supersample 1 quality 90",
+            session_id,
+        )
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            raise RuntimeError(
+                "ChimeraX did not write a preview. Check its log and ensure the MCP server "
+                "and ChimeraX share the same temporary directory."
+            ) from None
+        if not data.startswith(b"\xff\xd8\xff") or not data.endswith(b"\xff\xd9"):
+            raise RuntimeError("ChimeraX returned an incomplete or invalid JPEG preview")
+        return Image(data=data, format="jpeg")
 
 
 # ---------------------------------------------------------------------------

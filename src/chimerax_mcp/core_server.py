@@ -50,6 +50,7 @@ CORE_TOOL_NAMES: tuple[str, ...] = (
     "save_session",
     "open_session",
     "save_image",
+    "preview_image",
     "record_movie",
     "list_chimerax_commands",
     "get_command_documentation",

@@ -1846,3 +1846,45 @@ class TestDefaultOutputPaths:
         cmd = mock.call_args[0][0]
         assert os.path.join(tempfile.gettempdir(), "chimerax_movie_") in cmd
         assert cmd.split('"')[1].endswith(".mp4")
+
+
+class TestImageValidation:
+    @pytest.mark.parametrize("kwargs", [{"width": 0}, {"height": -1}, {"supersample": 0}])
+    async def test_invalid_export_dimensions(self, kwargs):
+        from chimerax_mcp.server import save_image
+
+        with patch("chimerax_mcp.server.run_chimerax_command") as run:
+            with pytest.raises(ValueError, match="positive"):
+                await save_image(**kwargs)
+        run.assert_not_awaited()
+
+    @pytest.mark.parametrize("kwargs", [{"width": 0}, {"height": 1601}])
+    async def test_invalid_preview_dimensions(self, kwargs):
+        from chimerax_mcp.server import preview_image
+
+        with patch("chimerax_mcp.server.run_chimerax_command") as run:
+            with pytest.raises(ValueError, match="1600"):
+                await preview_image(**kwargs)
+        run.assert_not_awaited()
+
+    @pytest.mark.parametrize("failure", ["missing", "partial", "exception"])
+    async def test_preview_failure_removes_temporary_files(self, failure):
+        from pathlib import Path
+        from chimerax_mcp.server import preview_image
+
+        paths = []
+
+        async def save(command, port):
+            assert port == 9123
+            path = Path(json.JSONDecoder().raw_decode(command[5:])[0])
+            paths.append(path)
+            if failure != "missing":
+                path.write_bytes(b"\xff\xd8\xff")
+            if failure == "exception":
+                raise RuntimeError("preview failed")
+            return make_result()
+
+        with patch("chimerax_mcp.server.run_chimerax_command", side_effect=save):
+            with pytest.raises(RuntimeError, match="preview"):
+                await preview_image(session_id=9123)
+        assert len(paths) == 1 and not paths[0].parent.exists()

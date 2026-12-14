@@ -90,10 +90,18 @@ async def _probe_running_ports(ports: list[int]) -> dict[int, bool]:
 def find_chimerax_executable() -> Optional[str]:
     """Return the path to the ChimeraX executable, or None if not found."""
     if CHIMERAX_PATH_OVERRIDE:
-        if os.path.exists(CHIMERAX_PATH_OVERRIDE):
+        valid_names = {"chimerax", "chimerax.exe"}
+        basename = os.path.basename(CHIMERAX_PATH_OVERRIDE).lower()
+        if basename not in valid_names:
+            logger.warning(
+                "CHIMERAX_PATH=%s rejected: filename must be one of %s",
+                CHIMERAX_PATH_OVERRIDE, sorted(valid_names),
+            )
+        elif os.path.isfile(CHIMERAX_PATH_OVERRIDE) and os.access(CHIMERAX_PATH_OVERRIDE, os.X_OK):
             logger.debug("Using CHIMERAX_PATH override: %s", CHIMERAX_PATH_OVERRIDE)
             return CHIMERAX_PATH_OVERRIDE
-        logger.warning("CHIMERAX_PATH=%s does not exist", CHIMERAX_PATH_OVERRIDE)
+        else:
+            logger.warning("CHIMERAX_PATH=%s does not exist or is not executable", CHIMERAX_PATH_OVERRIDE)
 
     for exe_name in ("ChimeraX", "chimerax", "ChimeraX.exe"):
         resolved = shutil.which(exe_name)

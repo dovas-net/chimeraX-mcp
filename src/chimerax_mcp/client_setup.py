@@ -8,7 +8,11 @@ import re
 import shlex
 import sys
 import tempfile
+import tomllib
+from collections.abc import MutableMapping
 from pathlib import Path
+
+import tomlkit
 
 
 SERVER_NAME = "chimerax"
@@ -131,7 +135,8 @@ def default_config_path(client: str, platform: str | None = None) -> Path | None
     if client == "cursor":
         return home / ".cursor/mcp.json"
     if client == "codex":
-        return home / ".codex/config.toml"
+        codex_home = os.environ.get("CODEX_HOME")
+        return (Path(codex_home).expanduser() if codex_home else home / ".codex") / "config.toml"
     if client == "windsurf":
         return home / ".codeium/windsurf/mcp_config.json"
     if client == "gemini":
@@ -196,15 +201,28 @@ def _render_json_document(client: str, command: str, args: list[str], timeout_se
     return json.dumps({root_key: server_config}, indent=2)
 
 
-def _render_codex_toml(command: str, args: list[str], timeout_sec: int) -> str:
-    args_text = json.dumps(args)
-    return (
-        f"[mcp_servers.{SERVER_NAME}]\n"
-        f"command = {json.dumps(command)}\n"
-        f"args = {args_text}\n"
-        "enabled = true\n"
-        f"tool_timeout_sec = {timeout_sec}\n"
-    )
+def _server_entry(data: MutableMapping, root_key: str) -> MutableMapping:
+    """Find or create a local server entry without discarding user settings."""
+    root = data.setdefault(root_key, {})
+    if not isinstance(root, MutableMapping):
+        raise ValueError(f"Expected a mapping at {root_key}. Config left unchanged.")
+    entry = root.setdefault(SERVER_NAME, {})
+    if not isinstance(entry, MutableMapping) or "url" in entry:
+        raise ValueError(f"Cannot merge local server into {root_key}.{SERVER_NAME}. Config left unchanged.")
+    return entry
+
+
+def _render_codex_toml(command: str, args: list[str], timeout_sec: int, text: str = "") -> str:
+    """Update only the launch settings, preserving TOML comments and nested tables."""
+    data = tomlkit.parse(text)
+    entry = _server_entry(data, "mcp_servers")
+    entry["command"] = command
+    entry["args"] = args
+    entry.setdefault("enabled", True)
+    entry["tool_timeout_sec"] = timeout_sec
+    updated = tomlkit.dumps(data)
+    tomllib.loads(updated)  # Confirm the generated file is valid before replacing it.
+    return updated
 
 
 def _render_continue_yaml(command: str, args: list[str]) -> str:
@@ -229,6 +247,8 @@ def render_config_for_client(
     client = normalize_client_name(client)
     if client in REMOTE_ONLY_CLIENTS:
         return REMOTE_ONLY_CLIENTS[client]
+    if timeout_sec <= 0:
+        raise ValueError("Timeout must be positive")
 
     profile = profile or default_profile_for_client(client)
     command, args = build_stdio_command(profile=profile, python_path=python_path)
@@ -297,33 +317,15 @@ def _upsert_json_config(
     else:
         data = {}
 
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object in {path}. Config left unchanged.")
     root_key, server_config = _json_server_config(client, command, args, timeout_sec)
-    existing_root = data.get(root_key)
-    if not isinstance(existing_root, dict):
-        existing_root = {}
-    existing_root.update(server_config)
-    data[root_key] = existing_root
+    entry = _server_entry(data, root_key)
+    for key, value in server_config[SERVER_NAME].items():
+        if key != "disabled" or key not in entry:
+            entry[key] = value
 
     _atomic_write(path, json.dumps(data, indent=2) + "\n")
-
-
-def _upsert_toml_section(path: Path, section_name: str, section_body: str) -> None:
-    """Replace or append a TOML section by name."""
-    text = path.read_text(encoding="utf-8") if path.exists() else ""
-    replacement = section_body.strip() + "\n"
-    pattern = re.compile(
-        rf"(?ms)^\[{re.escape(section_name)}\]\n.*?(?=^\[|\Z)"
-    )
-
-    if pattern.search(text):
-        updated = pattern.sub(replacement, text).rstrip() + "\n"
-    else:
-        updated = text.rstrip()
-        if updated:
-            updated += "\n\n"
-        updated += replacement
-
-    _atomic_write(path, updated)
 
 
 def _upsert_continue_yaml(path: Path, command: str, args: list[str]) -> None:
@@ -394,6 +396,8 @@ def setup_client_config(
     client = normalize_client_name(client)
     if client in REMOTE_ONLY_CLIENTS:
         raise ValueError(REMOTE_ONLY_CLIENTS[client])
+    if timeout_sec <= 0:
+        raise ValueError("Timeout must be positive")
 
     profile = profile or default_profile_for_client(client)
     command, args = build_stdio_command(profile=profile, python_path=python_path)
@@ -412,14 +416,13 @@ def setup_client_config(
             f"No default config path is known for '{client}'. Use print-config or pass --path explicitly."
         )
 
+    # Replace the real file atomically without breaking a user's config symlink.
+    target_path = target_path.resolve()
     if client in {"claude-desktop", "cursor", "copilot", "windsurf", "cline", "gemini"}:
         _upsert_json_config(target_path, client, command, args, timeout_sec)
     elif client == "codex":
-        _upsert_toml_section(
-            target_path,
-            f"mcp_servers.{SERVER_NAME}",
-            _render_codex_toml(command, args, timeout_sec),
-        )
+        text = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        _atomic_write(target_path, _render_codex_toml(command, args, timeout_sec, text))
     elif client == "continue":
         _upsert_continue_yaml(target_path, command, args)
     else:

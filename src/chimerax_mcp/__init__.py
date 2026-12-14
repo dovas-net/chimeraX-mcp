@@ -12,4 +12,4 @@ try:
     else:
         __version__ = version("chimerax-mcp")
 except (KeyError, PackageNotFoundError, OSError, tomllib.TOMLDecodeError):
-    __version__ = "0.4.0"
+    __version__ = "0.5.0"

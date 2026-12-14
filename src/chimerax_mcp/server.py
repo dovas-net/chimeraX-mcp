@@ -1,10 +1,9 @@
 """FastMCP server for ChimeraX with all tool definitions."""
 
-import asyncio
-import atexit
 import json
 import logging
 import os
+from contextlib import asynccontextmanager
 from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
@@ -33,27 +32,20 @@ from chimerax_mcp.docs import (
 
 logger = logging.getLogger("chimerax_mcp.tools")
 
-mcp = FastMCP("ChimeraX Bridge")
 
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-def _sync_cleanup():
-    """Synchronously close the shared aiohttp session at exit."""
+@asynccontextmanager
+async def server_lifespan(server: FastMCP):
+    """Close the REST client on the same event loop that owns it."""
     try:
-        asyncio.run(cleanup())
-    except RuntimeError:
-        # Event loop may still be running during shutdown; close connector directly
-        import chimerax_mcp.chimera_rest as _rest
-        if _rest._session is not None and not _rest._session.closed:
-            if _rest._session.connector is not None:
-                _rest._session.connector.close()
+        yield {}
+    finally:
+        await cleanup()
+
+
+mcp = FastMCP("ChimeraX Bridge", lifespan=server_lifespan)
 
 
 def main():
-    atexit.register(_sync_cleanup)
     mcp.run()
 
 
@@ -551,8 +543,8 @@ async def get_command_documentation(command_name: str) -> str:
 async def list_chimerax_instances() -> str:
     """List all detected running ChimeraX instances.
 
-    Scans known instances and common ports (8080-8089) for running
-    ChimeraX REST servers.
+    Checks the configured port, known instances, and common ports
+    (8080-8089, 7955, 9000) for ChimeraX REST servers.
     """
     instances = await list_running_instances()
     if not instances:

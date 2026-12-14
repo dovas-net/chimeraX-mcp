@@ -28,6 +28,27 @@ class TestRunCommand:
 
 
 class TestListModels:
+    async def test_missing_display_does_not_mean_hidden(self):
+        from chimerax_mcp.server import list_models
+
+        results = [
+            make_result(json_values=[[{"spec": "#1", "value": "sample"}]]),
+            RuntimeError("display unavailable"),
+            make_result(json_values=[[{"spec": "#1", "value": 15}]]),
+        ]
+        with patch("chimerax_mcp.server.run_chimerax_command", side_effect=results):
+            summary = await list_models()
+        assert "visibility unknown" in summary
+        assert "15 atoms" in summary
+
+    @pytest.mark.parametrize("data", ["invalid JSON", '["bad row"]', 1])
+    async def test_malformed_info_does_not_mean_empty_session(self, data):
+        from chimerax_mcp.server import list_models
+
+        with patch("chimerax_mcp.server.run_chimerax_command", return_value=make_result(json_values=[data])):
+            with pytest.raises(ValueError, match="ChimeraX info"):
+                await list_models()
+
     @pytest.mark.asyncio
     async def test_returns_model_list(self):
         from chimerax_mcp.server import list_models
@@ -63,6 +84,26 @@ class TestListModels:
 
 
 class TestGetModelInfo:
+    async def test_matches_model_by_id_in_each_query(self):
+        from chimerax_mcp.server import get_model_info
+
+        results = [
+            make_result(json_values=[[{"spec": "#1.2", "value": other}, {"spec": "#1", "value": value}]])
+            for other, value in [("child", "parent"), (101, 5), (22, 2), (161, 3), (False, True)]
+        ] + [make_result(json_values=[[]])]
+        with patch("chimerax_mcp.server.run_chimerax_command", side_effect=results):
+            summary = await get_model_info("#1")
+        assert "#1, parent, shown" in summary
+        assert "5 atoms" in summary
+        assert "child" not in summary
+
+    async def test_connection_failure_is_not_reported_as_missing_model(self):
+        from chimerax_mcp.server import get_model_info
+
+        with patch("chimerax_mcp.server.run_chimerax_command", side_effect=RuntimeError("offline")):
+            with pytest.raises(RuntimeError, match="offline"):
+                await get_model_info("1")
+
     @pytest.mark.asyncio
     async def test_returns_model_details(self):
         from chimerax_mcp.server import get_model_info
@@ -1808,6 +1849,33 @@ class TestModelIdNormalisation:
 
 
 class TestValidationBeforeSideEffects:
+    @pytest.mark.parametrize(("tool", "args"), [
+        ("close_models", ["  "]),
+        ("combine_models", [""]),
+        ("delete_atoms", ["#1; version"]),
+        ("select_atoms", ["#1\nversion"]),
+        ("get_chain_info", ["1", "/"]),
+        ("view_residue", ["1", "A", ":"]),
+        ("show_hide_objects", ["show", "#1", ""]),
+        ("manage_pseudobonds", [""]),
+        ("set_cartoon", ["   "]),
+        ("fit_in_map", ["#1", " "]),
+    ])
+    async def test_invalid_targets_run_nothing(self, tool, args):
+        from chimerax_mcp import server
+
+        with patch.object(server, "run_chimerax_command") as run:
+            with pytest.raises(ValueError):
+                await getattr(server, tool)(*args)
+        run.assert_not_awaited()
+
+    async def test_raw_commands_still_support_multiple_statements(self):
+        from chimerax_mcp.server import run_command
+
+        with patch("chimerax_mcp.server.run_chimerax_command", return_value=make_result()) as run:
+            await run_command("view; version")
+        run.assert_awaited_once_with("view; version", None)
+
     @pytest.mark.asyncio
     async def test_set_cartoon_bad_xsection_runs_nothing(self):
         from chimerax_mcp.server import set_cartoon

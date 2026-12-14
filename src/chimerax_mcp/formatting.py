@@ -10,11 +10,14 @@ logger = logging.getLogger("chimerax_mcp.formatting")
 def validate_atomspec(spec: str) -> str:
     """Validate and clean an atomspec string.
 
-    Strips whitespace and rejects empty strings. Returns the cleaned spec.
+    Reject empty selections and command separators in a single atomspec.
     """
     if spec is None:
         raise ValueError("Atomspec cannot be None")
-    spec = str(spec).strip()
+    spec = str(spec)
+    if any(separator in spec for separator in (";", "\n", "\r")):
+        raise ValueError("Atomspec cannot contain command separators or line breaks")
+    spec = spec.strip()
     if not spec:
         raise ValueError("Atomspec cannot be empty")
     return spec
@@ -232,8 +235,8 @@ def format_single_model_info(model: dict) -> list[str]:
     model_class = model.get("class", "")
 
     # Accept both old "shown" and new "display" keys
-    display = model.get("display", model.get("shown", False))
-    visibility = "shown" if display else "hidden"
+    display = model.get("display", model.get("shown"))
+    visibility = "visibility unknown" if display is None else ("shown" if display else "hidden")
 
     # Build the main line
     class_part = f" ({model_class})" if model_class else ""

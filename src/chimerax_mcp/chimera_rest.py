@@ -597,25 +597,18 @@ def parse_info_json(result: dict) -> list[dict]:
     if raw is None:
         return []
 
-    # If it's a JSON string, parse it
+    # Bad output must not be reported as an empty session.
     if isinstance(raw, str):
         try:
-            parsed = _json.loads(raw)
-        except _json.JSONDecodeError:
-            return []
-        if isinstance(parsed, list):
-            return parsed
-        elif isinstance(parsed, dict):
-            return [parsed]
-        return []
+            raw = _json.loads(raw)
+        except _json.JSONDecodeError as exc:
+            raise ValueError("Invalid JSON in ChimeraX info response") from exc
 
-    # Already parsed
-    if isinstance(raw, list):
-        return raw
     if isinstance(raw, dict):
         return [raw]
-
-    return []
+    if isinstance(raw, list) and all(isinstance(row, dict) for row in raw):
+        return raw
+    raise ValueError("Expected a list of objects in ChimeraX info response")
 
 
 # ---------------------------------------------------------------------------

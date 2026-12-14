@@ -61,7 +61,7 @@ def _model_spec(model_id) -> str:
     text = str(model_id).strip().lstrip("#")
     if not text:
         raise ValueError("Model ID cannot be empty")
-    return f"#{text}"
+    return validate_atomspec(f"#{text}")
 
 
 def _default_output_path(prefix: str, extension: str) -> str:
@@ -223,7 +223,7 @@ async def _get_chain_info_helper(
     Returns (formatted_text, chain_data_dict).
     """
     model_spec = _model_spec(model_id)
-    chain_id = str(chain_id).strip().lstrip("/")
+    chain_id = validate_atomspec(str(chain_id).strip().lstrip("/"))
     result = await run_chimerax_command(
         f"info chains {model_spec}/{chain_id}", session_id
     )
@@ -285,29 +285,15 @@ async def list_models(session_id: Optional[int] = None) -> str:
             "class": row.get("class", ""),
         }
 
-    # Step 2: Get visibility (display attribute)
-    try:
-        display_result = await run_chimerax_command(
-            "info models attribute display", session_id
-        )
-        for row in parse_info_json(display_result):
-            spec = row.get("spec", "")
-            if spec in models_by_spec:
-                models_by_spec[spec]["display"] = row.get("value", False)
-    except Exception:
-        pass
-
-    # Step 3: Get atom counts
-    try:
-        atoms_result = await run_chimerax_command(
-            "info models attribute num_atoms", session_id
-        )
-        for row in parse_info_json(atoms_result):
-            spec = row.get("spec", "")
-            if spec in models_by_spec:
-                models_by_spec[spec]["num_atoms"] = row.get("value")
-    except Exception:
-        pass
+    for attribute in ("display", "num_atoms"):
+        try:
+            result = await run_chimerax_command(f"info models attribute {attribute}", session_id)
+            for row in parse_info_json(result):
+                spec = row.get("spec")
+                if spec in models_by_spec:
+                    models_by_spec[spec][attribute] = row.get("value")
+        except Exception as exc:
+            logger.debug("Could not query model attribute %s: %s", attribute, exc)
 
     # Format output
     models = list(models_by_spec.values())
@@ -340,7 +326,7 @@ async def get_shown(session_id: Optional[int] = None) -> str:
     for row in rows:
         models.append({
             "spec": row.get("spec", "?"),
-            "display": row.get("value", False),
+            "display": row.get("value"),
         })
 
     return json.dumps({"models": models}, indent=2)
@@ -361,37 +347,28 @@ async def get_model_info(
         session_id: ChimeraX session port (defaults to primary session)
     """
     spec = _model_spec(model_id)
-    model_data: dict = {"spec": spec}
 
-    # Query 1: name + class
-    try:
-        result = await run_chimerax_command(f"info models {spec}", session_id)
-        rows = parse_info_json(result)
-        if not rows:
-            return f"Model {spec} not found (no models loaded)"
-        row = rows[0]
-        model_data["name"] = row.get("value", row.get("name", "unknown"))
-        model_data["class"] = row.get("class", "")
-    except Exception as e:
-        return f"Model {spec} not found: {e}"
+    async def query_model(command: str) -> dict | None:
+        # A parent model spec can also match submodels, in any order.
+        result = await run_chimerax_command(command, session_id)
+        return next((row for row in parse_info_json(result) if row.get("spec") == spec), None)
 
-    # Queries 2-5: individual attributes
-    attr_queries = [
-        ("num_atoms", "num_atoms"),
-        ("num_residues", "num_residues"),
-        ("num_bonds", "num_bonds"),
-        ("display", "display"),
-    ]
-    for attr_name, key in attr_queries:
+    row = await query_model(f"info models {spec}")
+    if row is None:
+        return f"Model {spec} not found. Use list_models() to check available IDs."
+    model_data = {
+        "spec": spec,
+        "name": row.get("value", row.get("name", "unknown")),
+        "class": row.get("class", ""),
+    }
+
+    for attribute in ("num_atoms", "num_residues", "num_bonds", "display"):
         try:
-            result = await run_chimerax_command(
-                f"info models {spec} attribute {attr_name}", session_id
-            )
-            rows = parse_info_json(result)
-            if rows:
-                model_data[key] = rows[0].get("value")
-        except Exception:
-            pass
+            row = await query_model(f"info models {spec} attribute {attribute}")
+            if row is not None:
+                model_data[attribute] = row.get("value")
+        except Exception as exc:
+            logger.debug("Could not query %s for %s: %s", attribute, spec, exc)
 
     # Format summary
     output_lines = format_single_model_info(model_data)
@@ -419,8 +396,8 @@ async def get_model_info(
                     f"  Chain {cid} ({ptype}): {len(residues)} residues, "
                     f"sequence length {len(seq)}"
                 )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not query chains for %s: %s", spec, exc)
 
     return "\n".join(output_lines)
 
@@ -486,8 +463,8 @@ async def view_residue(
         residue: Residue number (e.g., '100')
         session_id: ChimeraX session port (defaults to primary session)
     """
-    chain = str(chain).strip().lstrip("/")
-    residue = str(residue).strip().lstrip(":")
+    chain = validate_atomspec(str(chain).strip().lstrip("/"))
+    residue = validate_atomspec(str(residue).strip().lstrip(":"))
     spec = f"{_model_spec(model)}/{chain}:{residue}"
 
     # Center view on residue
@@ -816,7 +793,7 @@ async def show_hide_objects(
     if action not in ["show", "hide"]:
         raise ValueError("Action must be 'show' or 'hide'")
     atomspec = validate_atomspec(atomspec)
-    if any(letter not in "abcpsm" for letter in target):
+    if not target or any(letter not in "abcpsm" for letter in target):
         raise ValueError("Target must be one or more of 'a', 'b', 'p', 'c', 's', 'm'")
 
     # Select first for feedback on affected count
@@ -894,6 +871,7 @@ async def find_hbonds(target: str = "all", inter_model: bool = False, session_id
         inter_model: If True, find H-bonds between different models (default: False)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"hbonds {target}"
     if inter_model:
         command += " interModel true"
@@ -937,6 +915,7 @@ async def align_structures(match_model: str, ref_model: str, chain_pairing: str 
         chain_pairing: 'bb' (best-best chain pairing) or 'sc' (specific chain)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    match_model, ref_model = validate_atomspec(match_model), validate_atomspec(ref_model)
     command = f"matchmaker {match_model} to {ref_model} pairing {chain_pairing}"
     result = await run_chimerax_command(command, session_id)
     context = f"Structural alignment: {match_model} aligned to {ref_model}"
@@ -1035,6 +1014,7 @@ async def close_models(target: str = "all", session_id: Optional[int] = None) ->
         target: Atomspec of models to close (e.g., '#1', '#2,3', 'all')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"close {target}"
     result = await run_chimerax_command(command, session_id)
     context = f"Closed models: {target}"
@@ -1128,6 +1108,7 @@ async def measure_sasa(target: str = "all", session_id: Optional[int] = None) ->
         target: Atomspec to measure (default: 'all')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"measure sasa {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"SASA for {target}")
@@ -1145,6 +1126,7 @@ async def measure_center(target: str = "all", session_id: Optional[int] = None) 
         target: Atomspec to measure (default: 'all')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"measure center {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Center of mass for {target}")
@@ -1185,7 +1167,7 @@ async def get_sequence(model_id: str, chain_id: str, session_id: Optional[int] =
         session_id: ChimeraX session port (defaults to primary session)
     """
     model_spec = _model_spec(model_id)
-    chain_id = str(chain_id).strip().lstrip("/")
+    chain_id = validate_atomspec(str(chain_id).strip().lstrip("/"))
     result = await run_chimerax_command(f"info chains {model_spec}/{chain_id}", session_id)
     rows = parse_info_json(result)
     if not rows:
@@ -1254,6 +1236,7 @@ async def add_hydrogens(target: str = "all", session_id: Optional[int] = None) -
         target: Atomspec to add hydrogens to (default: 'all')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"addh {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Added hydrogens to {target}")
@@ -1272,6 +1255,7 @@ async def minimize_structure(target: str = "all", steps: int = 100, session_id: 
         steps: Number of minimization steps (default: 100)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"minimize {target} steps {steps}"
     result = await run_chimerax_command(command, session_id, timeout=300)
     return format_chimerax_response(result, f"Minimized {target} ({steps} steps)")
@@ -1290,6 +1274,7 @@ async def fit_in_map(model: str, map_model: str, session_id: Optional[int] = Non
         map_model: Atomspec for the map/volume (e.g., '#2')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    model, map_model = validate_atomspec(model), validate_atomspec(map_model)
     command = f"fitmap {model} inMap {map_model}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Fit {model} into map {map_model}")
@@ -1307,6 +1292,7 @@ async def measure_surface_area(target: str, session_id: Optional[int] = None) ->
         target: Atomspec for the surface to measure (e.g., '#1')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"measure area {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Surface area of {target}")
@@ -1324,6 +1310,7 @@ async def measure_map_stats(map_model: str, session_id: Optional[int] = None) ->
         map_model: Atomspec for the map/volume model (e.g., '#2')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    map_model = validate_atomspec(map_model)
     command = f"measure mapstats {map_model}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Map statistics for {map_model}")
@@ -1525,6 +1512,7 @@ async def create_surface(
         resolution: Surface resolution in Angstroms (0 = default)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if style not in ("solid", "mesh", "dot"):
         raise ValueError(f"Style must be 'solid', 'mesh', or 'dot', got '{style}'")
 
@@ -1651,6 +1639,7 @@ async def set_style(
         style: Display style - 'stick', 'ball' (ball-and-stick), 'sphere' (space-filling)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if style not in ("stick", "ball", "sphere"):
         raise ValueError(f"Style must be 'stick', 'ball', or 'sphere', got '{style}'")
     command = f"style {target} {style}"
@@ -1677,6 +1666,7 @@ async def set_cartoon(
         hide_backbone: Hide backbone atoms when showing cartoon (default: True)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if xsection and xsection not in ("oval", "rectangle", "barbell"):
         raise ValueError(f"xsection must be 'oval', 'rectangle', or 'barbell', got '{xsection}'")
 
@@ -1829,6 +1819,7 @@ async def show_contacts(
         both: Show contacts from both sides of the interface (default: True)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"interfaces {target}"
     if both:
         command += " bothSides true"
@@ -1853,6 +1844,7 @@ async def show_nucleotides(
         style: Display style - 'ladder', 'slab', 'tube', 'stubs', 'fill'
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if style not in ("ladder", "slab", "tube", "stubs", "fill"):
         raise ValueError(f"Style must be 'ladder', 'slab', 'tube', 'stubs', or 'fill'")
     command = f"nucleotides {target} {style}"
@@ -2134,6 +2126,7 @@ async def prep_for_docking(
         target: Atomspec for the model to prepare (e.g., '#1')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"dockprep {target}"
     result = await run_chimerax_command(command, session_id, timeout=120)
     return format_chimerax_response(result, f"Docking prep completed for {target}")
@@ -2154,6 +2147,7 @@ async def assign_secondary_structure(
         target: Atomspec for the model (e.g., '#1')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"dssp {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Secondary structure assigned for {target}")
@@ -2174,6 +2168,7 @@ async def find_cavities(
         target: Atomspec for the model (e.g., '#1')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"kvfinder {target}"
     result = await run_chimerax_command(command, session_id, timeout=120)
     return format_chimerax_response(result, f"Cavities detected in {target}")
@@ -2196,6 +2191,7 @@ async def morph_structures(
         frames: Number of interpolation frames between each pair (default: 20)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    models = validate_atomspec(models)
     command = f"morph {models} frames {frames}"
     result = await run_chimerax_command(command, session_id, timeout=120)
     return format_chimerax_response(result, f"Morph created for {models}")
@@ -2249,6 +2245,7 @@ async def combine_models(
         close_originals: Close the original models after combining (default: False)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    models = validate_atomspec(models)
     command = f"combine {models}"
     if name:
         command += f" name {quote_chimerax_arg(name)}"
@@ -2413,6 +2410,7 @@ async def add_charges(
         method: Charge method - 'am1-bcc' (default for small molecules), 'gasteiger'
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"addcharge {target} method {method}"
     result = await run_chimerax_command(command, session_id, timeout=120)
     return format_chimerax_response(result, f"Charges added to {target} ({method})")
@@ -2654,6 +2652,7 @@ async def tile_models(
         spacing_factor: Spacing between models as fraction of size (0 = auto)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    models = validate_atomspec(models)
     command = f"tile {models}"
     if columns > 0:
         command += f" columns {columns}"
@@ -2705,6 +2704,7 @@ async def set_size(
         ball_scale: Ball-and-stick scale factor (0 = no change)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"size {target}"
     if atom_radius > 0:
         command += f" atomRadius {atom_radius}"
@@ -2739,7 +2739,7 @@ async def move_model(
     """
     command = f"move {axis} {distance}"
     if models:
-        command += f" models {models}"
+        command += f" models {validate_atomspec(models)}"
     if frames > 0:
         command += f" {frames}"
     result = await run_chimerax_command(command, session_id)
@@ -2925,7 +2925,7 @@ async def name_selection(
         session_id: ChimeraX session port (defaults to primary session)
     """
     if atomspec:
-        command = f"name {name} {atomspec}"
+        command = f"name {name} {validate_atomspec(atomspec)}"
     else:
         command = f"name {name} sel"
     result = await run_chimerax_command(command, session_id)
@@ -2972,6 +2972,7 @@ async def struts(
         length: Maximum strut length in Angstroms (default: 7.0)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if not show:
         command = f"~struts {target}"
     else:
@@ -3033,6 +3034,7 @@ async def show_aniso(
         scale: Ellipsoid scale factor (default: 1.0)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if not show:
         command = f"~aniso {target}"
     else:
@@ -3078,6 +3080,7 @@ async def show_bumps(
         show: Show (True) or hide (False) bump display
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if not show:
         command = f"~bumps {target}"
     else:
@@ -3101,6 +3104,7 @@ async def check_chirality(
         target: Atomspec to check (e.g., '#1')
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     command = f"chirality {target}"
     result = await run_chimerax_command(command, session_id)
     return format_chimerax_response(result, f"Chirality check for {target}")
@@ -3309,6 +3313,7 @@ async def run_modeller(
         action: 'comparative' (homology modeling) or 'loops' (loop refinement)
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     if action not in ("comparative", "loops"):
         raise ValueError(f"Action must be 'comparative' or 'loops'")
     command = f"modeller {action} {target}"
@@ -3368,7 +3373,7 @@ async def show_mutation_scores(
 
 @mcp.tool()
 async def manage_pseudobonds(
-    target: str = "",
+    target: str,
     color: str = "",
     radius: float = 0.0,
     dashes: int = 0,
@@ -3388,10 +3393,11 @@ async def manage_pseudobonds(
         show: Show (True) or hide (False) pseudobonds
         session_id: ChimeraX session port (defaults to primary session)
     """
+    target = validate_atomspec(target)
     results = []
-    if not show and target:
+    if not show:
         results.append(await run_chimerax_command(f"hide {target} target pb", session_id))
-    elif target:
+    else:
         results.append(await run_chimerax_command(f"show {target} target pb", session_id))
         if color:
             results.append(await run_chimerax_command(f"color {target} {color}", session_id))
